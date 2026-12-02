@@ -19,6 +19,7 @@ from flask import Flask, Response, abort, jsonify, render_template, request, ses
 from werkzeug.exceptions import HTTPException
 from scripts import esp_image
 from web.github_lease import CredentialLease
+from web.rea_mcp import attach_rea
 
 MIB = 1024 * 1024
 MAX_INPUT = 100 * MIB
@@ -279,7 +280,7 @@ def create_app(overrides=None):
 
     @app.before_request
     def access():
-        if request.endpoint in {"health", "index", "login", "static", "receive_lease"}:
+        if request.endpoint in {"health", "index", "login", "static", "receive_lease", "rea_mcp"}:
             return
         if not session.get("csrf"):
             abort(401)
@@ -547,4 +548,5 @@ def create_app(overrides=None):
                     data = text_file.read(2 * MIB + 1)
                 return Response(data[:2 * MIB].decode("utf-8", "replace") + ("\n[Предпросмотр ограничен 2 МиБ]" if len(data) > 2 * MIB else ""), mimetype="text/plain")
 
+    attach_rea(app, github)
     return app
