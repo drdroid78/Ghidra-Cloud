@@ -122,8 +122,9 @@ jobs:
               assert "Calculator" in overview and "add" in overview
               found = repl(session, 's.lsp.find_symbol("Calculator/add", relative_path="app.py", include_body=True, max_matches=1)', "find-symbol")
               assert "left - right" in found, "Original symbol body not retrieved"
-              edited = repl(session, 's.edit.replace_symbol_body("Calculator/add", "app.py", "def add(self, left: int, right: int) -> int:\\n    return left + right")', "replace-symbol")
+              edited = repl(session, 's.edit.replace_symbol_body("Calculator/add", "app.py", "def add(self, left: int, right: int) -> int:\\n        return left + right")', "replace-symbol")
               source = (project/"app.py").read_text(encoding="utf-8")
+              (evidence/"app-after-edit.py").write_text(source,encoding="utf-8")
               assert "return left + right" in source and "return left - right" not in source
               compile(source, str(project/"app.py"), "exec")
               sys.path.insert(0,str(project))
