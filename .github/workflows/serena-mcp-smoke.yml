@@ -1,0 +1,142 @@
+name: Serena MCP smoke test
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/serena-mcp-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  serena:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned uv and Serena
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e
+        with:
+          enable-cache: false
+      - name: Install Serena v2.1.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv python install 3.13
+          uv tool install --python 3.13 serena-agent==2.1.0
+          echo "$(uv tool dir --bin)" >> "$GITHUB_PATH"
+          serena --version | tee "$RUNNER_TEMP/serena-version.txt"
+          serena init | tee "$RUNNER_TEMP/serena-init.txt"
+      - name: Create isolated Python fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          project="$RUNNER_TEMP/serena-fixture"
+          mkdir -p "$project"
+          git -C "$project" init -q
+          cat > "$project/app.py" <<'PY'
+          class Calculator:
+              def add(self, left: int, right: int) -> int:
+                  return left - right
+
+              def multiply(self, left: int, right: int) -> int:
+                  return left * right
+          PY
+          serena project create --language python "$project" | tee "$RUNNER_TEMP/serena-project-create.txt"
+          echo "SERENA_FIXTURE=$project" >> "$GITHUB_ENV"
+      - name: Test Serena MCP semantic navigation and edit
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/serena-evidence"
+          python - <<'PY'
+          import json, os, pathlib, select, subprocess, sys, time
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          project = pathlib.Path(os.environ["SERENA_FIXTURE"])
+          evidence = root / "serena-evidence"
+          log = open(evidence / "serena-server.log", "w")
+          server = subprocess.Popen(
+              ["serena", "start-mcp-server", "--project", str(project),
+               "--context", "chatgpt", "--open-web-dashboard", "false"],
+              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
+          seq = 0
+          def rpc(method, params=None, timeout=300):
+              global seq
+              seq += 1
+              server.stdin.write(json.dumps({"jsonrpc":"2.0","id":seq,"method":method,"params":params or {}})+"\n")
+              server.stdin.flush()
+              deadline = time.monotonic() + timeout
+              while time.monotonic() < deadline:
+                  if server.poll() is not None:
+                      raise RuntimeError("Serena process exited; see serena-server.log")
+                  ready, _, _ = select.select([server.stdout], [], [], min(1, max(0, deadline-time.monotonic())))
+                  if not ready:
+                      continue
+                  line = server.stdout.readline()
+                  if not line:
+                      continue
+                  try:
+                      msg = json.loads(line)
+                  except json.JSONDecodeError:
+                      continue
+                  if msg.get("id") == seq:
+                      if "error" in msg:
+                          raise RuntimeError(str(msg["error"]))
+                      return msg["result"]
+              raise TimeoutError("MCP "+method)
+          def call(name, args):
+              result = rpc("tools/call", {"name":name,"arguments":args})
+              (evidence / (name+".json")).write_text(json.dumps(result, indent=2), encoding="utf-8")
+              if result.get("isError"):
+                  raise RuntimeError(name+" failed: "+str(result.get("content"))[:3000])
+              return result
+          try:
+              init = rpc("initialize", {"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"serena-ci","version":"1"}})
+              (evidence/"initialize.json").write_text(json.dumps(init,indent=2),encoding="utf-8")
+              server.stdin.write(json.dumps({"jsonrpc":"2.0","method":"notifications/initialized"})+"\n")
+              server.stdin.flush()
+              catalog = rpc("tools/list")
+              tools = catalog.get("tools", [])
+              names = {item["name"] for item in tools}
+              (evidence/"tools.json").write_text(json.dumps(catalog,indent=2),encoding="utf-8")
+              required = {"activate_project","get_symbols_overview","find_symbol","replace_symbol_body"}
+              assert required <= names, "Missing Serena tools: "+str(required-names)
+              assert len(tools) <= 30, "ChatGPT context exceeded 30 tools: "+str(len(tools))
+              overview = call("get_symbols_overview", {"relative_path":"app.py","depth":2})
+              assert "Calculator" in json.dumps(overview,ensure_ascii=False)
+              found = call("find_symbol", {"name_path_pattern":"Calculator/add","relative_path":"app.py","include_body":True,"max_matches":1})
+              assert "left - right" in json.dumps(found,ensure_ascii=False), "Original symbol body not retrieved"
+              edited = call("replace_symbol_body", {"name_path":"Calculator/add","relative_path":"app.py","body":"def add(self, left: int, right: int) -> int:\n    return left + right"})
+              source = (project/"app.py").read_text(encoding="utf-8")
+              assert "return left + right" in source and "return left - right" not in source
+              compile(source, str(project/"app.py"), "exec")
+              sys.path.insert(0,str(project))
+              from app import Calculator
+              assert Calculator().add(2,3)==5
+              assert Calculator().multiply(2,3)==6
+              (evidence/"app.py").write_text(source,encoding="utf-8")
+              (evidence/"summary.json").write_text(json.dumps({
+                  "version":"2.1.0","context":"chatgpt","tool_count":len(tools),
+                  "required_tools_present":True,"symbol_overview":True,
+                  "find_symbol":True,"replace_symbol_body":True,
+                  "python_compile":True,"runtime_assertions":True
+              },indent=2),encoding="utf-8")
+              print("SERENA_MCP_SYMBOL_NAVIGATION_AND_EDIT_OK")
+          finally:
+              server.terminate()
+              try: server.wait(timeout=15)
+              except subprocess.TimeoutExpired: server.kill(); server.wait()
+              log.close()
+          PY
+      - name: Upload Serena evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: serena-mcp-smoke-evidence
+          path: |
+            ${{ runner.temp }}/serena-version.txt
+            ${{ runner.temp }}/serena-init.txt
+            ${{ runner.temp }}/serena-project-create.txt
+            ${{ runner.temp }}/serena-evidence/
+          retention-days: 7
+          if-no-files-found: warn
