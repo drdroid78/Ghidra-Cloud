@@ -1,0 +1,18 @@
+name: REA gateway tests
+on:
+  push:
+    branches: [feature/web-uploader]
+    paths: ['web/rea_mcp.py', 'web/uploader.py', 'web/test_rea_mcp.py', '.github/workflows/rea-gateway-test.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install -r web/requirements.txt
+      - run: python3 -m unittest -v web.test_uploader web.test_rea_mcp
