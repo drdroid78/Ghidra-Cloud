@@ -1,0 +1,216 @@
+name: Android ADB MCP
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/android-adb-mcp.yml']
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      project_dir:
+        type: string
+        required: true
+      package:
+        type: string
+        required: true
+      gradle_task:
+        type: string
+        default: assembleDebug
+      expected_text:
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PROJECT_DIR: ${{ inputs.project_dir }}
+      APP_PACKAGE: ${{ inputs.package }}
+      GRADLE_TASK: ${{ inputs.gradle_task || 'assembleDebug' }}
+      EXPECTED_TEXT: ${{ inputs.expected_text }}
+      ADB_MCP_VERSION: v0.25.0
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch and verify upstream ADB MCP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/adb-mcp/bin" "$RUNNER_TEMP/adb-report"
+          cd "$RUNNER_TEMP/adb-mcp"
+          curl -fsSL --retry 2 "https://github.com/iksnerd/adb-mcp/releases/download/$ADB_MCP_VERSION/adb-mcp_${ADB_MCP_VERSION}_linux_amd64.gz" -o adb-mcp.gz
+          echo "5bb92c916167fbdeecabef001e49a797c9ea7c37b1b73e2d6d9a410b55e9080a  adb-mcp.gz" | sha256sum -c -
+          gzip -dc adb-mcp.gz > bin/adb-mcp
+          chmod 755 bin/adb-mcp
+          echo "$RUNNER_TEMP/adb-mcp/bin" >> "$GITHUB_PATH"
+          bin/adb-mcp version | tee "$RUNNER_TEMP/adb-report/version.txt"
+      - name: Prepare JDK and Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -d "$sdk"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          test -e /dev/kvm
+          sudo chmod 666 /dev/kvm
+      - name: Prepare source or synthetic fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$PROJECT_DIR" ]]; then
+            project="$RUNNER_TEMP/adb-mcp-fixture"
+            mkdir -p "$project/app/src/main/java/org/example/adbmcp"
+            cd "$project"
+            printf "%s\n" "rootProject.name = 'AdbMcpSmoke'" > settings.gradle
+            gradle wrapper --gradle-version 8.9 --no-daemon
+            cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = 'AdbMcpSmoke'
+          include ':app'
+          EOF
+            cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'org.example.adbmcp'
+              compileSdk 35
+              defaultConfig { applicationId 'org.example.adbmcp'; minSdk 23; targetSdk 32; versionCode 1; versionName '1.0' }
+          }
+          EOF
+            cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"><application android:label="ADB MCP Smoke"><activity android:name=".MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application></manifest>
+          EOF
+            cat > app/src/main/java/org/example/adbmcp/MainActivity.java <<'EOF'
+          package org.example.adbmcp;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.widget.TextView;
+          public class MainActivity extends Activity {
+              public void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  TextView v = new TextView(this);
+                  v.setText("ADB MCP functional check 17");
+                  v.setTextSize(24);
+                  setContentView(v);
+              }
+          }
+          EOF
+            echo "PROJECT_DIR=$project" >> "$GITHUB_ENV"
+            echo "APP_PACKAGE=org.example.adbmcp" >> "$GITHUB_ENV"
+            echo "EXPECTED_TEXT=ADB MCP functional check 17" >> "$GITHUB_ENV"
+          else
+            project="$(realpath -e -- "$GITHUB_WORKSPACE/$PROJECT_DIR")"
+            [[ "$project/" == "$GITHUB_WORKSPACE/"* ]]
+            test -f "$project/gradlew"
+            [[ "$APP_PACKAGE" =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$ ]]
+            [[ "$GRADLE_TASK" =~ ^[a-zA-Z0-9_:]+$ ]]
+            test -n "$EXPECTED_TEXT"
+            echo "PROJECT_DIR=$project" >> "$GITHUB_ENV"
+          fi
+      - name: Start isolated emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name adb-mcp-ci --package "system-images;android-35;google_apis;x86_64"
+          "$ANDROID_HOME/emulator/emulator" -avd adb-mcp-ci -port 5554 -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect > "$RUNNER_TEMP/adb-report/emulator.log" 2>&1 &
+          timeout 360 bash -c 'until adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d "\r" | grep -qx 1; do sleep 5; done'
+          adb -s emulator-5554 shell input keyevent 82
+      - name: Exercise upstream MCP over stdio
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, json, os, pathlib, select, subprocess, time
+          report = pathlib.Path(os.environ["RUNNER_TEMP"]) / "adb-report"
+          project = pathlib.Path(os.environ["PROJECT_DIR"])
+          package = os.environ["APP_PACKAGE"]
+          serial = "emulator-5554"
+          seq = 0
+          log = open(report / "mcp-stderr.log", "w")
+          server = subprocess.Popen(["adb-mcp", "--sdk", os.environ["ANDROID_HOME"]],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
+          def send(message):
+              server.stdin.write((json.dumps(message) + "\n").encode())
+              server.stdin.flush()
+          def rpc(method, params=None, timeout=600):
+              global seq
+              seq += 1
+              send({"jsonrpc":"2.0","id":seq,"method":method,"params":params or {}})
+              end = time.monotonic() + timeout
+              while time.monotonic() < end:
+                  if not select.select([server.stdout], [], [], max(0, end-time.monotonic()))[0]:
+                      break
+                  line = server.stdout.readline()
+                  if not line:
+                      raise RuntimeError("ADB MCP stopped")
+                  msg = json.loads(line)
+                  if msg.get("id") != seq:
+                      continue
+                  if "error" in msg:
+                      raise RuntimeError(str(msg["error"]))
+                  return msg["result"]
+              raise TimeoutError(method)
+          def call(name, args=None):
+              result = rpc("tools/call", {"name":name,"arguments":args or {}})
+              (report / (name+".json")).write_text(json.dumps(result, indent=2))
+              if result.get("isError"):
+                  raise RuntimeError(name + " failed: " + str(result.get("content"))[:3000])
+              return result
+          try:
+              init = rpc("initialize", {"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"adb-cloud-ci","version":"1"}})
+              send({"jsonrpc":"2.0","method":"notifications/initialized"})
+              catalog = rpc("tools/list")
+              (report/"tools.json").write_text(json.dumps(catalog,indent=2))
+              required = {"doctor","list_devices","build_and_run","app_state","wait_for_text","screenshot","logcat","describe_ui"}
+              assert required <= {t["name"] for t in catalog["tools"]}
+              call("doctor")
+              devices = call("list_devices")
+              assert serial in json.dumps(devices), "Emulator not listed"
+              result = call("build_and_run", {"serial":serial,"project_dir":str(project),"package":package,
+                            "task":os.environ["GRADLE_TASK"],"args":["--no-daemon"]})
+              assert "installed" in json.dumps(result) and "launched" in json.dumps(result)
+              call("wait_for_text", {"serial":serial,"text":os.environ["EXPECTED_TEXT"],"timeout_s":60})
+              ui = call("describe_ui", {"serial":serial,"package":package,"filter":"all"})
+              assert os.environ["EXPECTED_TEXT"] in json.dumps(ui,ensure_ascii=False)
+              state = call("app_state", {"serial":serial,"package":package})
+              assert package in json.dumps(state)
+              shot = call("screenshot", {"serial":serial})
+              png = next(base64.b64decode(c["data"]) for c in shot["content"] if c.get("type") == "image")
+              assert png.startswith(b"\x89PNG\r\n\x1a\n") and len(png)>1000
+              (report/"screen.png").write_bytes(png)
+              call("logcat", {"serial":serial,"lines":300,"redact":True,"filter":package})
+              print("ADB_MCP_BUILD_INSTALL_UI_SCREENSHOT_OK")
+          finally:
+              server.terminate()
+              try: server.wait(timeout=15)
+              except subprocess.TimeoutExpired: server.kill(); server.wait()
+              log.close()
+          PY
+      - name: Collect exact APK and test evidence
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/adb-report"
+          mkdir -p "$report"
+          if [[ -n "$PROJECT_DIR" && -d "$PROJECT_DIR" ]]; then
+            find "$PROJECT_DIR" -path '*/build/outputs/apk/*' -name '*.apk' -type f -print0 | while IFS= read -r -d '' apk; do
+              rel="${apk#"$PROJECT_DIR/"}"
+              mkdir -p "$report/apks/$(dirname "$rel")"
+              cp "$apk" "$report/apks/$rel"
+            done
+          fi
+          (cd "$report"; find apks -type f -name '*.apk' -print0 2>/dev/null | xargs -0 -r sha256sum > apk-sha256.txt) || true
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: android-adb-mcp-report
+          path: ${{ runner.temp }}/adb-report/
+          retention-days: 7
+          if-no-files-found: error
