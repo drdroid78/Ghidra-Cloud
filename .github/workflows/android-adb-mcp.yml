@@ -34,18 +34,40 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Restore pinned ADB MCP release cache
+        id: adb-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/adb-mcp/adb-mcp.gz
+          key: adb-mcp-linux-amd64-v0.25.0-5bb92c916167fbde
       - name: Fetch and verify upstream ADB MCP
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/adb-mcp/bin" "$RUNNER_TEMP/adb-report"
           cd "$RUNNER_TEMP/adb-mcp"
-          curl -fsSL --retry 2 "https://github.com/iksnerd/adb-mcp/releases/download/$ADB_MCP_VERSION/adb-mcp_${ADB_MCP_VERSION}_linux_amd64.gz" -o adb-mcp.gz
-          echo "5bb92c916167fbdeecabef001e49a797c9ea7c37b1b73e2d6d9a410b55e9080a  adb-mcp.gz" | sha256sum -c -
+          expected="5bb92c916167fbdeecabef001e49a797c9ea7c37b1b73e2d6d9a410b55e9080a"
+          if ! printf '%s  adb-mcp.gz\n' "$expected" | sha256sum --status -c -; then
+            rm -f adb-mcp.gz
+            asset="adb-mcp_${ADB_MCP_VERSION}_linux_amd64.gz"
+            if ! gh release download "$ADB_MCP_VERSION" --repo iksnerd/adb-mcp --pattern "$asset" --output adb-mcp.gz; then
+              rm -f adb-mcp.gz
+              curl -fsSL --retry 2 "https://github.com/iksnerd/adb-mcp/releases/download/$ADB_MCP_VERSION/$asset" -o adb-mcp.gz
+            fi
+          fi
+          printf '%s  adb-mcp.gz\n' "$expected" | sha256sum -c -
           gzip -dc adb-mcp.gz > bin/adb-mcp
           chmod 755 bin/adb-mcp
           echo "$RUNNER_TEMP/adb-mcp/bin" >> "$GITHUB_PATH"
           bin/adb-mcp version | tee "$RUNNER_TEMP/adb-report/version.txt"
+      - name: Save verified ADB MCP release cache
+        if: steps.adb-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/adb-mcp/adb-mcp.gz
+          key: adb-mcp-linux-amd64-v0.25.0-5bb92c916167fbde
       - name: Prepare JDK and Android SDK
         shell: bash
         run: |
