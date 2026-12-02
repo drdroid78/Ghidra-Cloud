@@ -78,6 +78,9 @@ jobs:
           test -d "$sdk"
           echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
           "$sdk/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          test -x "$sdk/platform-tools/adb"
+          printf '%s\n' "$sdk/platform-tools" "$sdk/emulator" >> "$GITHUB_PATH"
+          "$sdk/platform-tools/adb" version
           test -e /dev/kvm
           sudo chmod 666 /dev/kvm
       - name: Prepare source or synthetic fixture
