@@ -230,7 +230,7 @@ jobs:
               devices = call("list_devices")
               assert serial in json.dumps(devices), "Emulator not listed"
               result = call("build_and_run", {"serial":serial,"project_dir":str(project),"package":package,
-                            "task":os.environ["GRADLE_TASK"],"args":["--no-daemon"]})
+                            "task":os.environ["GRADLE_TASK"],"args":["--no-daemon","--stacktrace"]})
               assert "installed" in json.dumps(result) and "launched" in json.dumps(result)
               call("wait_for_text", {"serial":serial,"text":os.environ["EXPECTED_TEXT"],"timeout_s":60})
               ui = call("describe_ui", {"serial":serial,"package":package,"filter":"all"})
@@ -256,6 +256,13 @@ jobs:
           set -euo pipefail
           report="$RUNNER_TEMP/adb-report"
           mkdir -p "$report"
+          if [[ -d /tmp/adb-mcp-gradle ]]; then
+            mkdir -p "$report/gradle-logs"
+            find /tmp/adb-mcp-gradle -maxdepth 1 -type f -name '*.log' -exec cp -- {} "$report/gradle-logs/" \;
+            for log in "$report"/gradle-logs/*.log; do
+              [[ -f "$log" ]] && tail -120 "$log" || true
+            done
+          fi
           if [[ -n "$PROJECT_DIR" && -d "$PROJECT_DIR" ]]; then
             find "$PROJECT_DIR" -path '*/build/outputs/apk/*' -name '*.apk' -type f -print0 | while IFS= read -r -d '' apk; do
               rel="${apk#"$PROJECT_DIR/"}"
