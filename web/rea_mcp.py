@@ -6,6 +6,7 @@ gateway and credential lease; no GitHub credentials are exposed to clients.
 import hashlib
 import hmac
 import json
+import os
 import re
 import tempfile
 import uuid
@@ -121,7 +122,10 @@ def attach_rea(app, github):
     @app.post("/rea/mcp")
     def rea_mcp():
         supplied = request.headers.get("Authorization", "")
-        if not hmac.compare_digest(supplied.encode(), ("Bearer " + token()).encode()):
+        proxy_token = os.environ.get("REA_MCP_PROXY_TOKEN", "")
+        owner_ok = hmac.compare_digest(supplied.encode(), ("Bearer " + token()).encode())
+        proxy_ok = len(proxy_token) >= 32 and hmac.compare_digest(supplied.encode(), ("Bearer " + proxy_token).encode())
+        if not (owner_ok or proxy_ok):
             return jsonify(error="Unauthorized"), 401, {"WWW-Authenticate": "Bearer"}
         if not request.is_json:
             return jsonify(error="Content-Type must be application/json"), 415
