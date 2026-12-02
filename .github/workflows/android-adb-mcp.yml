@@ -116,10 +116,43 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name adb-mcp-ci --package "system-images;android-35;google_apis;x86_64"
-          "$ANDROID_HOME/emulator/emulator" -avd adb-mcp-ci -port 5554 -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect > "$RUNNER_TEMP/adb-report/emulator.log" 2>&1 &
-          timeout 360 bash -c 'until adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d "\r" | grep -qx 1; do sleep 5; done'
+          export ANDROID_USER_HOME="$RUNNER_TEMP/adb-android-home"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          unset ANDROID_SDK_HOME
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf '%s\n' "ANDROID_USER_HOME=$ANDROID_USER_HOME" "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" "ANDROID_EMULATOR_HOME=$ANDROID_EMULATOR_HOME" >> "$GITHUB_ENV"
+          avd="$ANDROID_AVD_HOME/adb-mcp-ci.avd"
+          report="$RUNNER_TEMP/adb-report"
+          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name adb-mcp-ci --path "$avd" --package "system-images;android-35;google_apis;x86_64" 2>&1 | tee "$report/avd-create.log"
+          test -s "$avd/config.ini" || { echo "::error::AVD configuration not created at $avd"; exit 1; }
+          # Register the actual, verified AVD directory in the same search root used by emulator.
+          printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-35\n' "$avd" > "$ANDROID_AVD_HOME/adb-mcp-ci.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | tee "$report/avd-list.txt"
+          grep -qx adb-mcp-ci "$report/avd-list.txt"
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd adb-mcp-ci -port 5554 -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect > "$report/emulator.log" 2>&1 &
+          emu_pid=$!
+          deadline=$((SECONDS+360))
+          while :; do
+            if ! kill -0 "$emu_pid" 2>/dev/null; then
+              echo "::error::Emulator process exited"
+              tail -100 "$report/emulator.log"
+              exit 1
+            fi
+            if timeout 10 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d "\r" | grep -qx 1; then
+              break
+            fi
+            if (( SECONDS >= deadline )); then
+              adb devices -l
+              tail -100 "$report/emulator.log"
+              echo "::error::Android boot timeout"
+              exit 1
+            fi
+            sleep 5
+          done
           adb -s emulator-5554 shell input keyevent 82
+          adb devices -l | tee "$report/devices.txt"
       - name: Exercise upstream MCP over stdio
         shell: bash
         run: |
