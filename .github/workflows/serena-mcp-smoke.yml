@@ -91,7 +91,7 @@ jobs:
                   raise RuntimeError(name+" failed: "+str(result.get("content"))[:3000])
               return result
           def result_text(result):
-              return "\\n".join(c.get("text","") for c in result.get("content",[]) if c.get("type")=="text")
+              return "\n".join(c.get("text","") for c in result.get("content",[]) if c.get("type")=="text")
           def repl(session, code, label):
               result = call("serena_repl", {"session":session,"code":code})
               (evidence / (label+".txt")).write_text(result_text(result), encoding="utf-8")
@@ -99,7 +99,7 @@ jobs:
           try:
               init = rpc("initialize", {"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"serena-ci","version":"1"}})
               (evidence/"initialize.json").write_text(json.dumps(init,indent=2),encoding="utf-8")
-              server.stdin.write(json.dumps({"jsonrpc":"2.0","method":"notifications/initialized"})+"\\n")
+              server.stdin.write(json.dumps({"jsonrpc":"2.0","method":"notifications/initialized"})+"\n")
               server.stdin.flush()
               catalog = rpc("tools/list")
               tools = catalog.get("tools", [])
