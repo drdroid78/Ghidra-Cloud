@@ -90,23 +90,39 @@ jobs:
               if result.get("isError"):
                   raise RuntimeError(name+" failed: "+str(result.get("content"))[:3000])
               return result
+          def result_text(result):
+              return "\\n".join(c.get("text","") for c in result.get("content",[]) if c.get("type")=="text")
+          def repl(session, code, label):
+              result = call("serena_repl", {"session":session,"code":code})
+              (evidence / (label+".txt")).write_text(result_text(result), encoding="utf-8")
+              return result_text(result)
           try:
               init = rpc("initialize", {"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"serena-ci","version":"1"}})
               (evidence/"initialize.json").write_text(json.dumps(init,indent=2),encoding="utf-8")
-              server.stdin.write(json.dumps({"jsonrpc":"2.0","method":"notifications/initialized"})+"\n")
+              server.stdin.write(json.dumps({"jsonrpc":"2.0","method":"notifications/initialized"})+"\\n")
               server.stdin.flush()
               catalog = rpc("tools/list")
               tools = catalog.get("tools", [])
               names = {item["name"] for item in tools}
               (evidence/"tools.json").write_text(json.dumps(catalog,indent=2),encoding="utf-8")
-              required = {"activate_project","get_symbols_overview","find_symbol","replace_symbol_body"}
-              assert required <= names, "Missing Serena tools: "+str(required-names)
+              required = {"activate_project","initial_instructions","serena_repl"}
+              assert required <= names, "Missing Serena ChatGPT tools: "+str(required-names)
               assert len(tools) <= 30, "ChatGPT context exceeded 30 tools: "+str(len(tools))
-              overview = call("get_symbols_overview", {"relative_path":"app.py","depth":2})
-              assert "Calculator" in json.dumps(overview,ensure_ascii=False)
-              found = call("find_symbol", {"name_path_pattern":"Calculator/add","relative_path":"app.py","include_body":True,"max_matches":1})
-              assert "left - right" in json.dumps(found,ensure_ascii=False), "Original symbol body not retrieved"
-              edited = call("replace_symbol_body", {"name_path":"Calculator/add","relative_path":"app.py","body":"def add(self, left: int, right: int) -> int:\n    return left + right"})
+              instructions = call("initial_instructions", {})
+              instructions_text = result_text(instructions)
+              import re
+              match = re.search("Your Serena session id is .(.+?).", instructions_text)
+              assert match, "Serena session id missing from initial instructions"
+              session = match.group(1)
+              activated = call("activate_project", {"project":str(project),"session":session})
+              assert "activated" in result_text(activated).lower()
+              api_info = repl(session, 's.info("lsp.get_symbols_overview", "lsp.find_symbol", "edit.replace_symbol_body")', "api-info")
+              assert "get_symbols_overview" in api_info and "find_symbol" in api_info and "replace_symbol_body" in api_info
+              overview = repl(session, 's.lsp.get_symbols_overview("app.py", depth=2)', "symbol-overview")
+              assert "Calculator" in overview and "add" in overview
+              found = repl(session, 's.lsp.find_symbol("Calculator/add", relative_path="app.py", include_body=True, max_matches=1)', "find-symbol")
+              assert "left - right" in found, "Original symbol body not retrieved"
+              edited = repl(session, 's.edit.replace_symbol_body("Calculator/add", "app.py", "def add(self, left: int, right: int) -> int:\\n    return left + right")', "replace-symbol")
               source = (project/"app.py").read_text(encoding="utf-8")
               assert "return left + right" in source and "return left - right" not in source
               compile(source, str(project/"app.py"), "exec")
@@ -117,17 +133,16 @@ jobs:
               (evidence/"app.py").write_text(source,encoding="utf-8")
               (evidence/"summary.json").write_text(json.dumps({
                   "version":"2.1.0","context":"chatgpt","tool_count":len(tools),
-                  "required_tools_present":True,"symbol_overview":True,
-                  "find_symbol":True,"replace_symbol_body":True,
-                  "python_compile":True,"runtime_assertions":True
+                  "tools":sorted(names),"project_activation":True,
+                  "symbol_overview":True,"find_symbol":True,
+                  "replace_symbol_body":True,"python_compile":True,"runtime_assertions":True
               },indent=2),encoding="utf-8")
-              print("SERENA_MCP_SYMBOL_NAVIGATION_AND_EDIT_OK")
+              print("SERENA_MCP_REPL_SYMBOL_NAVIGATION_AND_EDIT_OK")
           finally:
               server.terminate()
               try: server.wait(timeout=15)
               except subprocess.TimeoutExpired: server.kill(); server.wait()
               log.close()
-          PY
       - name: Upload Serena evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
